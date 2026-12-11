@@ -7,14 +7,18 @@ import streamlit as st
 import torch
 import torchvision.models as models
 import torchvision.transforms as trns
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
-# ------------------ 設定儲存路徑 ------------------
+# ------------------ 設定儲存路徑與參數 ------------------
 MODEL_DIR = "model_data"
 os.makedirs(MODEL_DIR, exist_ok=True)
 
 MODEL_PATH = os.path.join(MODEL_DIR, "face_model.yml")
 LABELS_PATH = os.path.join(MODEL_DIR, "labels.pickle")
+DATASET_DIR = os.path.join(MODEL_DIR, "dataset")
+
+# LBPH 辨識誤差門檻（數值越小代表越相似，建議依實際光線在 70 ~ 90 之間微調）
+LBPH_CONFIDENCE_THRESHOLD = 80.0
 
 # COCO 類別中文對照表
 _COCO_ZH_NAMES = {
@@ -186,7 +190,7 @@ _COCO_INSTANCE_CATEGORY_NAMES = [
 ]
 
 
-# 快取載入 PyTorch 模型
+# ------------------ 快取載入模型與工具 ------------------
 @st.cache_resource
 def load_detection_model():
   model = models.detection.fasterrcnn_resnet50_fpn(
@@ -196,14 +200,97 @@ def load_detection_model():
   return model
 
 
-# 載入自定義 LBPH 人臉模型
+@st.cache_resource
+def load_face_cascade():
+  cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+  return cv2.CascadeClassifier(cascade_path)
+
+
+@st.cache_resource
+def load_chinese_font(size: int = 18):
+  """自動尋找常見系統中文字型（支援 Windows / macOS / Linux）"""
+  candidate_fonts = [
+      "C:/Windows/Fonts/msjh.ttc",  # Windows 微軟正黑體
+      "C:/Windows/Fonts/kaiu.ttf",  # Windows 標楷體
+      "/System/Library/Fonts/PingFang.ttc",  # macOS 蘋方
+      "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",  # Linux Noto
+      "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",  # Linux 文泉驛正黑
+  ]
+  for font_path in candidate_fonts:
+    if os.path.exists(font_path):
+      try:
+        return ImageFont.truetype(font_path, size)
+      except Exception:
+        pass
+  return ImageFont.load_default()
+
+
+# ------------------ 人臉前處理與精準裁切 ------------------
+def preprocess_face_for_lbph(gray_face_200: np.ndarray) -> np.ndarray:
+  """使用 CLAHE 對 200x200 灰階人臉做局部對比度與光照正規化"""
+  clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+  return clahe.apply(gray_face_200)
+
+
+def extract_face_roi(
+    gray_image: np.ndarray,
+    face_cascade,
+    target_size=(200, 200),
+    padding_ratio=0.15,
+    fallback_top_ratio=0.75,
+):
+  """
+    從灰階影像擷取人臉區域（註冊與辨識共用，確保特徵分佈一致）：
+    1. 優先以 Haar Cascade 偵測最大人臉並外擴 padding_ratio
+    2. 未偵測到正面人臉時，退回取上方 fallback_top_ratio 區域
+    """
+  if gray_image is None or gray_image.size == 0:
+    return None
+
+  h, w = gray_image.shape[:2]
+  faces = face_cascade.detectMultiScale(
+      gray_image,
+      scaleFactor=1.1,
+      minNeighbors=5,
+      minSize=(45, 45),
+  )
+
+  if len(faces) > 0:
+    fx, fy, fw, fh = max(faces, key=lambda box: box[2] * box[3])
+    pad_w = int(fw * padding_ratio)
+    pad_h = int(fh * padding_ratio)
+    x0 = max(0, fx - pad_w)
+    y0 = max(0, fy - pad_h)
+    x1 = min(w, fx + fw + pad_w)
+    y1 = min(h, fy + fh + pad_h)
+  else:
+    x0, y0, x1, y1 = 0, 0, w, max(1, int(h * fallback_top_ratio))
+
+  roi = gray_image[y0:y1, x0:x1]
+  if roi.size == 0:
+    return None
+
+  resized = cv2.resize(roi, target_size, interpolation=cv2.INTER_AREA)
+  return preprocess_face_for_lbph(resized)
+
+
+def create_lbph_recognizer():
+  return cv2.face.LBPHFaceRecognizer_create(
+      radius=1,
+      neighbors=8,
+      grid_x=8,
+      grid_y=8,
+  )
+
+
+# ------------------ 模型載入、重建與繪圖工具 ------------------
 def load_face_model():
   recognizer = None
   label_map = {}
   has_custom_model = False
   if os.path.exists(MODEL_PATH) and os.path.exists(LABELS_PATH):
     try:
-      recognizer = cv2.face.LBPHFaceRecognizer_create()
+      recognizer = create_lbph_recognizer()
       recognizer.read(MODEL_PATH)
       with open(LABELS_PATH, "rb") as f:
         loaded_data = pickle.load(f)
@@ -221,15 +308,72 @@ def load_face_model():
   return recognizer, label_map, has_custom_model
 
 
-# 過濾重複框（NMS）
+def rebuild_model_files(current_label_map):
+  """依 dataset 目錄現況重新訓練 LBPH 模型（含水平翻轉資料增強）"""
+  all_faces = []
+  all_ids = []
+  new_label_map = {}
+
+  if os.path.exists(DATASET_DIR):
+    name_list = sorted(
+        [
+            d
+            for d in os.listdir(DATASET_DIR)
+            if os.path.isdir(os.path.join(DATASET_DIR, d))
+        ]
+    )
+    for current_id, name in enumerate(name_list):
+      existing_code = ""
+      for _, v in current_label_map.items():
+        if v.get("name") == name:
+          existing_code = v.get("code", "")
+          break
+      new_label_map[current_id] = {"name": name, "code": existing_code}
+
+      person_dir = os.path.join(DATASET_DIR, name)
+      for img_name in os.listdir(person_dir):
+        if img_name.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+          img_path = os.path.join(person_dir, img_name)
+          try:
+            pil_img = Image.open(img_path).convert("L")
+            face_arr = np.array(pil_img)
+            face_arr = preprocess_face_for_lbph(
+                cv2.resize(face_arr, (200, 200))
+            )
+
+            # 原始樣本
+            all_faces.append(face_arr)
+            all_ids.append(current_id)
+
+            # 水平翻轉增強（提升不同角度容錯率並避免單張樣本報錯）
+            all_faces.append(cv2.flip(face_arr, 1))
+            all_ids.append(current_id)
+          except Exception:
+            pass
+
+  if len(all_faces) > 0:
+    recognizer = create_lbph_recognizer()
+    recognizer.train(all_faces, np.array(all_ids))
+    recognizer.save(MODEL_PATH)
+    with open(LABELS_PATH, "wb") as f:
+      pickle.dump(new_label_map, f)
+  else:
+    for path in (MODEL_PATH, LABELS_PATH):
+      if os.path.exists(path):
+        os.remove(path)
+
+
 def filter_valid_indices(boxes, labels, scores):
+  """過濾低信心分數與高度重疊的人物框（簡化版 NMS）"""
   valid_indices = []
   for i, (bbox, label_idx, score) in enumerate(zip(boxes, labels, scores)):
     eng_name = _COCO_INSTANCE_CATEGORY_NAMES[label_idx]
-    if score >= 0.7:
-      if eng_name == "person":
+    if eng_name == "person":
+      if score >= 0.7:
         is_redundant = False
         for j in valid_indices:
+          if _COCO_INSTANCE_CATEGORY_NAMES[labels[j]] != "person":
+            continue
           jb = boxes[j]
           inter_x0 = max(bbox[0], jb[0])
           inter_y0 = max(bbox[1], jb[1])
@@ -244,82 +388,38 @@ def filter_valid_indices(boxes, labels, scores):
             break
         if not is_redundant:
           valid_indices.append(i)
-      else:
-        if score >= 0.6:
-          valid_indices.append(i)
+    else:
+      if score >= 0.65:
+        valid_indices.append(i)
   return valid_indices
 
 
-# 畫外框與標籤
-def draw_box_with_label(display_image, x0, y0, x1, y1, label_text):
-  cv2.rectangle(display_image, (x0, y0), (x1, y1), (18, 127, 15), 2)
+def draw_boxes_with_chinese_labels(image_rgb: np.ndarray, detections: list):
+  """
+    使用 PIL 繪製邊界框與支援繁體中文的標籤
+    detections: [{"box": (x0, y0, x1, y1), "label": str, "color": (r, g, b)}, ...]
+    """
+  pil_img = Image.fromarray(image_rgb)
+  draw = ImageDraw.Draw(pil_img)
+  font = load_chinese_font(size=18)
 
-  font = cv2.FONT_HERSHEY_SIMPLEX
-  font_scale = 0.5
-  ((text_w, text_h), _) = cv2.getTextSize(label_text, font, font_scale, 1)
-  back_tl = (x0, max(0, y0 - int(1.4 * text_h)))
-  back_br = (x0 + text_w + 6, max(text_h + 4, y0))
-  cv2.rectangle(display_image, back_tl, back_br, (18, 127, 15), -1)
-  cv2.putText(
-      display_image,
-      label_text,
-      (x0 + 3, max(text_h + 1, y0 - int(0.4 * text_h))),
-      font,
-      font_scale,
-      (255, 255, 255),
-      1,
-      cv2.LINE_AA,
-  )
+  for det in detections:
+    x0, y0, x1, y1 = det["box"]
+    label_text = det["label"]
+    color = det.get("color", (18, 127, 15))
 
+    draw.rectangle([x0, y0, x1, y1], outline=color, width=3)
 
-# 依目前 dataset 與標籤紀錄重建 LBPH 模型；若無資料則清理模型檔
-def rebuild_model_files(current_label_map):
-  dataset_path = os.path.join(MODEL_DIR, "dataset")
-  all_faces = []
-  all_ids = []
-  new_label_map = {}
+    text_bbox = draw.textbbox((0, 0), label_text, font=font)
+    text_w = text_bbox[2] - text_bbox[0]
+    text_h = text_bbox[3] - text_bbox[1]
 
-  if os.path.exists(dataset_path):
-    name_list = sorted(
-        [
-            d
-            for d in os.listdir(dataset_path)
-            if os.path.isdir(os.path.join(dataset_path, d))
-        ]
-    )
-    for current_id, name in enumerate(name_list):
-      existing_code = ""
-      for _, v in current_label_map.items():
-        if v.get("name") == name:
-          existing_code = v.get("code", "")
-          break
-      new_label_map[current_id] = {"name": name, "code": existing_code}
+    bg_top = max(0, y0 - text_h - 8)
+    bg_bottom = max(text_h + 8, y0)
+    draw.rectangle([x0, bg_top, x0 + text_w + 10, bg_bottom], fill=color)
+    draw.text((x0 + 5, bg_top + 2), label_text, fill=(255, 255, 255), font=font)
 
-      person_dir = os.path.join(dataset_path, name)
-      for img_name in os.listdir(person_dir):
-        if img_name.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
-          img_path = os.path.join(person_dir, img_name)
-          try:
-            pil_img = Image.open(img_path).convert("L")
-            all_faces.append(np.array(pil_img))
-            all_ids.append(current_id)
-          except Exception:
-            pass
-
-  if len(all_faces) == 1:
-    all_faces.append(cv2.flip(all_faces[0], 1))
-    all_ids.append(all_ids[0])
-
-  if len(all_faces) > 0:
-    recognizer = cv2.face.LBPHFaceRecognizer_create()
-    recognizer.train(all_faces, np.array(all_ids))
-    recognizer.save(MODEL_PATH)
-    with open(LABELS_PATH, "wb") as f:
-      pickle.dump(new_label_map, f)
-  else:
-    for path in (MODEL_PATH, LABELS_PATH):
-      if os.path.exists(path):
-        os.remove(path)
+  return np.array(pil_img)
 
 
 # ------------------ Streamlit 介面佈局與 CSS 樣式優化 ------------------
@@ -346,7 +446,7 @@ st.markdown(
         border-color: #2e6930;
     }
     </style>
-""",
+    """,
     unsafe_allow_html=True,
 )
 
@@ -368,7 +468,7 @@ menu = st.sidebar.radio(
 if menu == "1. 註冊與訓練新人物":
   st.header("👤 步驟一：新增人物與上傳照片訓練")
   st.write(
-      "輸入人物姓名與編號，並上傳照片（可支援單張大頭照/證件照或多張照片）。"
+      "輸入人物姓名與編號，並上傳照片（建議每人上傳 3~5 張不同光線或角度的照片以提升準確度）。"
   )
 
   raw_input_name = st.text_input(
@@ -391,7 +491,8 @@ if menu == "1. 註冊與訓練新人物":
       person_name = parts[0]
       person_code = parts[1] if len(parts) > 1 else ""
 
-      with st.spinner("正在處理影像並訓練 AI 模型中..."):
+      with st.spinner("正在偵測人臉、執行光照正規化並訓練模型中..."):
+        face_cascade = load_face_cascade()
         label_map = {}
         if os.path.exists(LABELS_PATH):
           try:
@@ -405,17 +506,19 @@ if menu == "1. 註冊與訓練新人物":
           except Exception:
             label_map = {}
 
-        person_folder = os.path.join(MODEL_DIR, "dataset", person_name)
+        person_folder = os.path.join(DATASET_DIR, person_name)
         os.makedirs(person_folder, exist_ok=True)
 
+        saved_count = 0
         for uploaded_file in uploaded_files:
           try:
-            image = Image.open(uploaded_file).convert("L")
-            w, h = image.size
-            image_face = image.crop((0, 0, w, int(h * 0.75)))
-            image_resized = image_face.resize((200, 200))
-            file_name = f"face_{os.urandom(4).hex()}.jpg"
-            image_resized.save(os.path.join(person_folder, file_name))
+            pil_gray = Image.open(uploaded_file).convert("L")
+            gray_np = np.array(pil_gray)
+            face_roi = extract_face_roi(gray_np, face_cascade)
+            if face_roi is not None:
+              file_name = f"face_{os.urandom(4).hex()}.jpg"
+              cv2.imwrite(os.path.join(person_folder, file_name), face_roi)
+              saved_count += 1
           except Exception:
             pass
 
@@ -432,18 +535,22 @@ if menu == "1. 註冊與訓練新人物":
 
         rebuild_model_files(temp_map)
 
-        if os.path.exists(MODEL_PATH) and os.path.exists(LABELS_PATH):
+        if (
+            saved_count > 0
+            and os.path.exists(MODEL_PATH)
+            and os.path.exists(LABELS_PATH)
+        ):
           st.success(
-              f"🎉 成功為「{person_name}」完成訓練與資料累積！模型已更新並儲存。"
+              f"🎉 成功為「{person_name}」擷取 {saved_count} 張人臉特徵並完成模型更新！"
           )
           st.balloons()
         else:
-          st.error("訓練資料不足！請確認上傳的圖片檔案格式正確。")
+          st.error("訓練資料不足！請確認上傳的圖片檔案格式正確且包含清晰人臉。")
 
 # ------------------ 功能二：COCO 物件識別 ------------------
 elif menu == "2. COCO 物件識別":
   st.header("📦 COCO 物件識別")
-  st.write("上傳照片進行通用物件檢測，僅顯示標註框，不輸出下方點名文字。")
+  st.write("上傳照片進行通用物件檢測，顯示中文類別標籤與信心分數。")
 
   coco_file = st.file_uploader(
       "上傳要進行物件識別的照片",
@@ -469,43 +576,30 @@ elif menu == "2. COCO 物件識別":
         scores = predictions["scores"].cpu().numpy()
 
         valid_indices = filter_valid_indices(boxes, labels, scores)
-        detected_count = 0
+        detections = []
 
         for i in valid_indices:
-          bbox = boxes[i]
-          label_idx = labels[i]
-          score = scores[i]
-
-          x0, y0, x1, y1 = map(int, bbox)
-          eng_name = _COCO_INSTANCE_CATEGORY_NAMES[label_idx]
+          x0, y0, x1, y1 = map(int, boxes[i])
+          eng_name = _COCO_INSTANCE_CATEGORY_NAMES[labels[i]]
           zh_name = _COCO_ZH_NAMES.get(eng_name, eng_name)
-          label_text = f"{zh_name} ({int(score * 100)}%)"
+          label_text = f"{zh_name} ({int(scores[i] * 100)}%)"
+          detections.append({
+              "box": (x0, y0, x1, y1),
+              "label": label_text,
+              "color": (18, 127, 15),
+          })
 
-          draw_box_with_label(display_image, x0, y0, x1, y1, label_text)
-          detected_count += 1
-
-        if detected_count == 0:
+        if len(detections) == 0:
           h_img, w_img, _ = display_image.shape
-          cv2.rectangle(
-              display_image,
-              (10, 10),
-              (w_img - 10, h_img - 10),
-              (255, 165, 0),
-              3,
-          )
-          cv2.putText(
-              display_image,
-              "一般目標辨識",
-              (20, 40),
-              cv2.FONT_HERSHEY_SIMPLEX,
-              0.8,
-              (255, 165, 0),
-              2,
-              cv2.LINE_AA,
-          )
+          detections.append({
+              "box": (10, 10, w_img - 10, h_img - 10),
+              "label": "未偵測到特定目標",
+              "color": (255, 140, 0),
+          })
 
+        result_image = draw_boxes_with_chinese_labels(display_image, detections)
         st.image(
-            display_image, caption="COCO 物件識別結果", use_container_width=True
+            result_image, caption="COCO 物件識別結果", use_container_width=True
         )
 
 # ------------------ 功能三：機器學習人臉識別 ------------------
@@ -521,6 +615,8 @@ elif menu == "3. 機器學習人臉識別":
       key="ml_uploader",
   )
 
+  show_debug_conf = st.checkbox("顯示 LBPH 原始誤差值 (conf) 供調校參考")
+
   if st.button("🚀 開始機器學習人臉識別", type="primary", key="btn_ml"):
     if ml_file is None:
       st.error("請先上傳圖片！")
@@ -529,8 +625,10 @@ elif menu == "3. 機器學習人臉識別":
       if not has_custom_model or recognizer is None:
         st.warning("目前尚無已儲存的人物模型，請先前往「1. 註冊與訓練新人物」。")
       else:
-        with st.spinner("AI 正在進行機器學習人臉比對中..."):
+        with st.spinner("AI 正在定位人物並進行人臉特徵比對中..."):
           det_model = load_detection_model()
+          face_cascade = load_face_cascade()
+
           image = Image.open(ml_file).convert("RGB")
           image_tensor = trns.ToTensor()(image)
 
@@ -550,37 +648,53 @@ elif menu == "3. 機器學習人臉識別":
               if _COCO_INSTANCE_CATEGORY_NAMES[labels[i]] == "person"
           ]
 
+          detections = []
           detection_records = []
 
           for i in person_indices:
             x0, y0, x1, y1 = map(int, boxes[i])
-            box_h = y1 - y0
-            face_y1 = y0 + int(box_h * 0.75)
-            person_crop_gray = gray[y0:face_y1, x0:x1]
+            person_gray = gray[max(0, y0) : max(0, y1), max(0, x0) : max(0, x1)]
 
             label_text = "未知人物"
-            if person_crop_gray.size > 100:
-              try:
-                face_resized = cv2.resize(person_crop_gray, (200, 200))
-                p_id, conf = recognizer.predict(face_resized)
+            box_color = (120, 120, 120)
 
-                if p_id in label_map and conf < 110:
-                  person_info = label_map.get(p_id)
+            face_roi = extract_face_roi(person_gray, face_cascade)
+            if face_roi is not None:
+              try:
+                p_id, conf = recognizer.predict(face_roi)
+                if p_id in label_map and conf < LBPH_CONFIDENCE_THRESHOLD:
+                  person_info = label_map[p_id]
                   custom_name = person_info["name"]
                   custom_code = person_info.get("code", "")
-                  sim_score = max(0, int(100 - conf / 1.5))
-                  label_text = f"{custom_name} ({sim_score}%)"
+                  sim_score = max(0, min(100, int(100 - conf)))
 
+                  if show_debug_conf:
+                    label_text = (
+                        f"{custom_name} ({sim_score}% | conf:{conf:.1f})"
+                    )
+                  else:
+                    label_text = f"{custom_name} ({sim_score}%)"
+
+                  box_color = (18, 127, 15)
                   detection_records.append(
                       {"name": custom_name, "code": custom_code}
                   )
+                elif show_debug_conf:
+                  label_text = f"未知人物 (conf:{conf:.1f})"
               except Exception:
                 pass
 
-            draw_box_with_label(display_image, x0, y0, x1, y1, label_text)
+            detections.append({
+                "box": (x0, y0, x1, y1),
+                "label": label_text,
+                "color": box_color,
+            })
 
+          result_image = draw_boxes_with_chinese_labels(
+              display_image, detections
+          )
           st.image(
-              display_image,
+              result_image,
               caption="機器學習人臉識別結果",
               use_container_width=True,
           )
@@ -657,8 +771,8 @@ elif menu == "4. 管理與修改已儲存模型":
           new_name = parts[0]
           new_code = parts[1] if len(parts) > 1 else ""
 
-          old_folder = os.path.join(MODEL_DIR, "dataset", selected_name)
-          new_folder = os.path.join(MODEL_DIR, "dataset", new_name)
+          old_folder = os.path.join(DATASET_DIR, selected_name)
+          new_folder = os.path.join(DATASET_DIR, new_name)
 
           if os.path.exists(old_folder):
             if old_folder != new_folder:
@@ -667,16 +781,14 @@ elif menu == "4. 管理與修改已儲存模型":
               os.rename(old_folder, new_folder)
 
           label_map[selected_id] = {"name": new_name, "code": new_code}
-
-          with open(LABELS_PATH, "wb") as f:
-            pickle.dump(label_map, f)
+          rebuild_model_files(label_map)
 
           st.success(f"已成功更新「{selected_name}」的模型資料！")
           st.rerun()
 
     with col2:
       if st.button("🗑️ 刪除此人物模型", type="secondary"):
-        target_folder = os.path.join(MODEL_DIR, "dataset", selected_name)
+        target_folder = os.path.join(DATASET_DIR, selected_name)
         if os.path.exists(target_folder):
           shutil.rmtree(target_folder)
 
