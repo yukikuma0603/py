@@ -1,1 +1,39 @@
+# Python 虛擬環境與快取
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+venv/
+.venv/
+env/
+ENV/
 
+# Streamlit 本機設定
+.streamlit/secrets.toml
+
+# 訓練資料與模型權重（避免上傳個人人臉照片與本機訓練產出）
+model_data/dataset/
+model_data/*.yml
+model_data/*.pickle
+
+# 編輯器與系統暫存檔
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
