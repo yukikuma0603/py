@@ -29,7 +29,11 @@
 
 ```text
 .
-├── app.py                  # Streamlit 主程式
+├── app.py                  # Streamlit 入口主檔與四大功能互動介面
+├── config.py               # 路徑常數、辨識門檻與 COCO 類別對照表
+├── detectors.py            # 偵測模型載入、人臉裁切前處理與重疊框過濾
+├── face_manager.py         # LBPH 模型載入、訓練重建與人物資料管理
+├── visualizer.py           # 中文字型載入與邊界框繪製工具
 ├── requirements.txt        # Python 套件相依清單
 ├── .gitignore              # Git 忽略規則
 ├── README.md               # 專案說明文件
